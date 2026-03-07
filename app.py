@@ -10,6 +10,12 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from data_refresh import (
+    AUTO_REFRESH_INTERVAL,
+    ensure_spray_data,
+    get_file_signature,
+)
+
 DEFAULT_PARQUET = Path("data/spring_training_2026_spray.parquet")
 DEFAULT_CSV = Path("data/spring_training_2026_spray.csv")
 
@@ -25,8 +31,16 @@ def resolve_data_path(path_hint: str) -> Path | None:
     return None
 
 
+def resolve_refresh_target(path_hint: str) -> Path:
+    candidate = Path(path_hint).expanduser()
+    if candidate.suffix.lower() in {".parquet", ".csv"}:
+        return candidate
+    return DEFAULT_PARQUET
+
+
 @st.cache_data(show_spinner=False)
-def load_data(path: str) -> pd.DataFrame:
+def load_data(path: str, file_signature: tuple[int, int]) -> pd.DataFrame:
+    del file_signature
     file_path = Path(path)
     if file_path.suffix.lower() == ".csv":
         df = pd.read_csv(file_path)
@@ -150,6 +164,13 @@ def build_chart(df: pd.DataFrame) -> go.Figure:
     return fig
 
 
+@st.fragment(run_every=AUTO_REFRESH_INTERVAL)
+def run_auto_refresh(refresh_target: str) -> None:
+    status = ensure_spray_data(Path(refresh_target))
+    if status.refreshed:
+        st.rerun()
+
+
 def main() -> None:
     st.set_page_config(page_title="Spring Training 2026 Spray Charts", layout="wide")
     st.title("Spring Training 2026 Spray Charts")
@@ -158,8 +179,10 @@ def main() -> None:
     with st.sidebar:
         st.header("Controls")
         path_hint = st.text_input("Dataset path", value=str(DEFAULT_PARQUET))
-        if st.button("Reload dataset"):
-            st.cache_data.clear()
+
+    refresh_target = resolve_refresh_target(path_hint)
+    refresh_status = ensure_spray_data(refresh_target)
+    run_auto_refresh(str(refresh_target))
 
     data_path = resolve_data_path(path_hint)
     if data_path is None:
@@ -169,8 +192,14 @@ def main() -> None:
         )
         st.stop()
 
+    if refresh_status.error:
+        st.warning(
+            "Automatic refresh failed. Showing the most recent local dataset instead. "
+            f"Details: {refresh_status.error}"
+        )
+
     st.caption(f"Loaded: `{data_path}`")
-    df = load_data(str(data_path))
+    df = load_data(str(data_path), get_file_signature(data_path))
 
     available_dates = sorted(d for d in df["game_date"].dropna().unique() if isinstance(d, dt.date))
     available_teams = sorted(df["team_label"].dropna().unique())
@@ -180,18 +209,22 @@ def main() -> None:
         else []
     )
 
+    latest_data_date = available_dates[-1].isoformat() if available_dates else "unknown"
+    st.caption(f"Latest data date: {latest_data_date}")
+
     with st.sidebar:
         date_filter_mode = st.selectbox(
             "Day filter",
             options=["All dates", "Single date", "Date range"],
-            index=0,
+            index=1,
         )
         selected_date: dt.date | None = None
         selected_date_range: tuple[dt.date, dt.date] | None = None
         if date_filter_mode == "Single date" and available_dates:
+            default_date = dt.date.today() if dt.date.today() in available_dates else available_dates[-1]
             selected_date = st.date_input(
                 "Day",
-                value=available_dates[-1],
+                value=default_date,
                 min_value=available_dates[0],
                 max_value=available_dates[-1],
             )
